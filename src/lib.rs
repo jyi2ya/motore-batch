@@ -15,6 +15,15 @@ use std::{
     task::Poll,
 };
 
+/// The trait that a custom lock must implement.
+pub use lock_api::RawMutex;
+/// Marker types that implementors of [`RawMutex`] use for the `GuardMarker` associated type.
+pub use lock_api::{GuardNoSend, GuardSend};
+/// The service trait that [`BatchedService`] wraps.
+pub use motore::UnaryService;
+/// The default lock of [`BatchedService`] and [`BatchRequestService`].
+pub use parking_lot::RawMutex as DefaultLock;
+
 use futures_intrusive::{
     buffer::ArrayBuf,
     channel::{
@@ -22,9 +31,7 @@ use futures_intrusive::{
         shared::{GenericReceiver, GenericSender, generic_channel},
     },
 };
-use lock_api::RawMutex;
 use lockfree_object_pool::LinearObjectPool;
-use motore::UnaryService;
 
 /// A request handed from the single-request service to the batching loop.
 struct Envelope<Request, Response: 'static, Error: 'static, Lock>
@@ -90,14 +97,13 @@ type RequestReceiver<Request, Response, Error, Lock> = GenericReceiver<
 /// waits on the receiver until the batching loop writes the response.
 ///
 /// `Lock` parameterizes the lock used by the internal channels and defaults
-/// to `parking_lot::RawMutex`. Environments without parking support can pass
-/// a custom lock that implements [`lock_api::RawMutex`], for example a spin
-/// lock.
+/// to [`DefaultLock`]. Environments without parking support can pass a
+/// custom lock that implements [`RawMutex`], for example a spin lock.
 pub struct BatchRequestService<
     Request: 'static,
     Response: 'static,
     Error: 'static,
-    Lock = parking_lot::RawMutex,
+    Lock = DefaultLock,
 > where
     Lock: RawMutex + Send + Sync + 'static,
 {
@@ -184,15 +190,14 @@ enum PollOutcome<Batch, Output> {
 /// Collects requests into batches and calls a batched service.
 ///
 /// `Lock` parameterizes the lock used by the internal channels and defaults
-/// to `parking_lot::RawMutex`. Environments without parking support can pass
-/// a custom lock that implements [`lock_api::RawMutex`], for example a spin
-/// lock.
+/// to [`DefaultLock`]. Environments without parking support can pass a
+/// custom lock that implements [`RawMutex`], for example a spin lock.
 pub struct BatchedService<
     Request: 'static,
     Response: 'static,
     Error: 'static,
     Service,
-    Lock = parking_lot::RawMutex,
+    Lock = DefaultLock,
 > where
     Lock: RawMutex + Send + Sync + 'static,
 {

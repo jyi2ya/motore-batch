@@ -9,9 +9,7 @@ use std::{
 };
 
 use futures::future::join_all;
-use lock_api::RawMutex;
-use motore::UnaryService;
-use motore_batch::BatchedService;
+use motore_batch::{BatchedService, GuardSend, RawMutex, UnaryService};
 
 /// A spin lock for exercising the custom lock path.
 struct SpinLock(AtomicBool);
@@ -21,7 +19,7 @@ struct SpinLock(AtomicBool);
 unsafe impl RawMutex for SpinLock {
     const INIT: Self = Self(AtomicBool::new(false));
 
-    type GuardMarker = lock_api::GuardSend;
+    type GuardMarker = GuardSend;
 
     fn lock(&self) {
         while self.0.swap(true, Ordering::Acquire) {
