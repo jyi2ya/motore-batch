@@ -1,0 +1,13 @@
+[package]
+name = "motore-batch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[dependencies]
+futures-intrusive = "0.5"
+lockfree-object-pool = "0.1.6"
+motore = "0.4"
+
+[dev-dependencies]
+futures = "0.3"
