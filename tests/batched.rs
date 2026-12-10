@@ -1,13 +1,42 @@
 use std::{
     convert::Infallible,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
 };
 
 use futures::future::join_all;
+use lock_api::RawMutex;
 use motore::UnaryService;
 use motore_batch::BatchedService;
+
+/// A spin lock for exercising the custom lock path.
+struct SpinLock(AtomicBool);
+
+// SAFETY: the lock only guards short critical sections in a single-threaded
+// test executor, so spinning never deadlocks.
+unsafe impl RawMutex for SpinLock {
+    const INIT: Self = Self(AtomicBool::new(false));
+
+    type GuardMarker = lock_api::GuardSend;
+
+    fn lock(&self) {
+        while self.0.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn try_lock(&self) -> bool {
+        !self.0.swap(true, Ordering::Acquire)
+    }
+
+    unsafe fn unlock(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Yields to the executor once before returning.
 async fn yield_once() {
@@ -187,4 +216,22 @@ fn empty_task_with_infallible_service() {
         futures::executor::block_on(batched.run(|_service| async move { 7u8 })),
         7
     );
+}
+
+#[test]
+fn custom_lock_supports_batching() {
+    let service = DoublingService::new(false);
+    let batch_sizes = Arc::clone(&service.batch_sizes);
+    let batched = BatchedService::<u32, u32, TestError, DoublingService, SpinLock>::new_with_lock(
+        None, service,
+    );
+    let result = futures::executor::block_on(batched.run(|service| async move {
+        join_all((0..3u32).map(|request| service.call(request)))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+    }));
+
+    assert_eq!(result.unwrap(), vec![0, 2, 4]);
+    assert_eq!(*lock(&batch_sizes), vec![3]);
 }

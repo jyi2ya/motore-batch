@@ -158,6 +158,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "futures-intrusive",
+ "lock_api",
  "lockfree-object-pool",
  "motore",
  "parking_lot",

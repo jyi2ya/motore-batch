@@ -19,56 +19,98 @@ use futures_intrusive::{
     buffer::ArrayBuf,
     channel::{
         TryReceiveError,
-        shared::{
-            GenericReceiver, GenericSender, Receiver, Sender, generic_channel, unbuffered_channel,
-        },
+        shared::{GenericReceiver, GenericSender, generic_channel},
     },
 };
+use lock_api::RawMutex;
 use lockfree_object_pool::LinearObjectPool;
 use motore::UnaryService;
+
+/// A request handed from the single-request service to the batching loop.
+struct Envelope<Request, Response: 'static, Error: 'static, Lock>
+where
+    Lock: RawMutex,
+{
+    /// The request to send as part of a batch.
+    request: Request,
+    /// Sends the response for this request back to its waiting call.
+    back: BackSender<Response, Error, Lock>,
+}
+
+impl<Request, Response, Error, Lock> fmt::Debug for Envelope<Request, Response, Error, Lock>
+where
+    Lock: RawMutex,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Envelope").finish_non_exhaustive()
+    }
+}
 
 /// Buffer of a back channel, which carries at most one response.
 type BackChannel<Response, Error> = ArrayBuf<Result<Response, Error>, [Result<Response, Error>; 1]>;
 
 /// Sends one response from the batching loop back to a waiting call.
-type BackSender<Response, Error> =
-    GenericSender<parking_lot::RawMutex, Result<Response, Error>, BackChannel<Response, Error>>;
+type BackSender<Response, Error, Lock> =
+    GenericSender<Lock, Result<Response, Error>, BackChannel<Response, Error>>;
 
 /// Receives one response from the batching loop for a waiting call.
-type BackReceiver<Response, Error> =
-    GenericReceiver<parking_lot::RawMutex, Result<Response, Error>, BackChannel<Response, Error>>;
+type BackReceiver<Response, Error, Lock> =
+    GenericReceiver<Lock, Result<Response, Error>, BackChannel<Response, Error>>;
 
 /// A sender and receiver pair of a back channel, one per in-flight call.
-type BackChannelPair<Response, Error> =
-    (BackSender<Response, Error>, BackReceiver<Response, Error>);
+type BackChannelPair<Response, Error, Lock> = (
+    BackSender<Response, Error, Lock>,
+    BackReceiver<Response, Error, Lock>,
+);
 
-/// A request handed from the single-request service to the batching loop.
-struct Envelope<Request, Response: 'static, Error: 'static> {
-    /// The request to send as part of a batch.
-    request: Request,
-    /// Sends the response for this request back to its waiting call.
-    back: BackSender<Response, Error>,
-}
+/// Buffer of the request channel, which never stores an envelope.
+type RequestChannel<Request, Response, Error, Lock> = ArrayBuf<
+    Envelope<Request, Response, Error, Lock>,
+    [Envelope<Request, Response, Error, Lock>; 0],
+>;
 
-impl<Request, Response, Error> fmt::Debug for Envelope<Request, Response, Error> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Envelope").finish_non_exhaustive()
-    }
-}
+/// Sends envelopes from the single-request service to the batching loop.
+type RequestSender<Request, Response, Error, Lock> = GenericSender<
+    Lock,
+    Envelope<Request, Response, Error, Lock>,
+    RequestChannel<Request, Response, Error, Lock>,
+>;
+
+/// Receives envelopes from the single-request service.
+type RequestReceiver<Request, Response, Error, Lock> = GenericReceiver<
+    Lock,
+    Envelope<Request, Response, Error, Lock>,
+    RequestChannel<Request, Response, Error, Lock>,
+>;
 
 /// The single-request service passed to the task builder.
 ///
 /// Each call borrows a back channel sender and receiver pair from the pool,
 /// sends an envelope carrying the sender through the unbuffered channel, and
 /// waits on the receiver until the batching loop writes the response.
-pub struct BatchRequestService<Request: 'static, Response: 'static, Error: 'static> {
+///
+/// `Lock` parameterizes the lock used by the internal channels and defaults
+/// to `parking_lot::RawMutex`. Environments without parking support can pass
+/// a custom lock that implements [`lock_api::RawMutex`], for example a spin
+/// lock.
+pub struct BatchRequestService<
+    Request: 'static,
+    Response: 'static,
+    Error: 'static,
+    Lock = parking_lot::RawMutex,
+> where
+    Lock: RawMutex + Send + Sync + 'static,
+{
     /// Sends envelopes to the batching loop.
-    sender: Sender<Envelope<Request, Response, Error>>,
+    sender: RequestSender<Request, Response, Error, Lock>,
     /// Pool of reusable back channel sender and receiver pairs.
-    back_pool: Arc<LinearObjectPool<BackChannelPair<Response, Error>>>,
+    back_pool: Arc<LinearObjectPool<BackChannelPair<Response, Error, Lock>>>,
 }
 
-impl<Request, Response, Error> Clone for BatchRequestService<Request, Response, Error> {
+impl<Request, Response, Error, Lock> Clone for BatchRequestService<Request, Response, Error, Lock>
+where
+    Lock: RawMutex + Send + Sync + 'static,
+{
     /// Creates another handle to the same batching loop.
     fn clone(&self) -> Self {
         Self {
@@ -78,7 +120,11 @@ impl<Request, Response, Error> Clone for BatchRequestService<Request, Response, 
     }
 }
 
-impl<Request, Response, Error> fmt::Debug for BatchRequestService<Request, Response, Error> {
+impl<Request, Response, Error, Lock> fmt::Debug
+    for BatchRequestService<Request, Response, Error, Lock>
+where
+    Lock: RawMutex + Send + Sync + 'static,
+{
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BatchRequestService")
@@ -86,11 +132,12 @@ impl<Request, Response, Error> fmt::Debug for BatchRequestService<Request, Respo
     }
 }
 
-impl<Request, Response, Error> BatchRequestService<Request, Response, Error>
+impl<Request, Response, Error, Lock> BatchRequestService<Request, Response, Error, Lock>
 where
     Request: Send,
     Response: Send,
     Error: Send,
+    Lock: RawMutex + Send + Sync + 'static,
 {
     /// Sends the request to the batching loop and waits for its response.
     async fn call_inner(&self, request: Request) -> Result<Response, Error> {
@@ -109,12 +156,13 @@ where
     }
 }
 
-impl<Request, Response, Error> UnaryService<Request>
-    for BatchRequestService<Request, Response, Error>
+impl<Request, Response, Error, Lock> UnaryService<Request>
+    for BatchRequestService<Request, Response, Error, Lock>
 where
     Request: Send,
     Response: Send,
     Error: Send,
+    Lock: RawMutex + Send + Sync + 'static,
 {
     type Response = Response;
 
@@ -134,19 +182,34 @@ enum PollOutcome<Batch, Output> {
 }
 
 /// Collects requests into batches and calls a batched service.
-pub struct BatchedService<Request: 'static, Response: 'static, Error: 'static, Service> {
+///
+/// `Lock` parameterizes the lock used by the internal channels and defaults
+/// to `parking_lot::RawMutex`. Environments without parking support can pass
+/// a custom lock that implements [`lock_api::RawMutex`], for example a spin
+/// lock.
+pub struct BatchedService<
+    Request: 'static,
+    Response: 'static,
+    Error: 'static,
+    Service,
+    Lock = parking_lot::RawMutex,
+> where
+    Lock: RawMutex + Send + Sync + 'static,
+{
     /// Maximum number of requests to collect in one batch.
     max_batch: Option<NonZeroUsize>,
     /// Receives requests from the single-request service.
-    receiver: Receiver<Envelope<Request, Response, Error>>,
+    receiver: RequestReceiver<Request, Response, Error, Lock>,
     /// Single-request service handed to the task builder.
-    request_service: BatchRequestService<Request, Response, Error>,
+    request_service: BatchRequestService<Request, Response, Error, Lock>,
     /// Service called with each collected batch of requests.
     service: Service,
 }
 
-impl<Request, Response, Error, Service> fmt::Debug
-    for BatchedService<Request, Response, Error, Service>
+impl<Request, Response, Error, Service, Lock> fmt::Debug
+    for BatchedService<Request, Response, Error, Service, Lock>
+where
+    Lock: RawMutex + Send + Sync + 'static,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -162,7 +225,7 @@ where
     Error: Clone + Send + 'static,
     Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
 {
-    /// Creates a batching service around `service`.
+    /// Creates a batching service around `service` with the default lock.
     ///
     /// `service` accepts a batch of requests and returns one response for each
     /// request in the same order. `max_batch` limits the number of requests in
@@ -172,26 +235,30 @@ where
     where
         MaxBatch: Into<Option<NonZeroUsize>>,
     {
-        let (sender, receiver) = unbuffered_channel::<Envelope<Request, Response, Error>>();
-        let back_pool = Arc::new(LinearObjectPool::new(
-            || {
-                generic_channel::<
-                    parking_lot::RawMutex,
-                    Result<Response, Error>,
-                    BackChannel<Response, Error>,
-                >(1)
-            },
-            |back| {
-                while back.1.try_receive().is_ok() {}
-            },
-        ));
-        let request_service = BatchRequestService { sender, back_pool };
-        Self {
-            max_batch: max_batch.into(),
-            receiver,
-            request_service,
-            service,
-        }
+        build_batched_service(max_batch, service)
+    }
+}
+
+impl<Request, Response, Error, Service, Lock>
+    BatchedService<Request, Response, Error, Service, Lock>
+where
+    Request: Send + 'static,
+    Response: Send + 'static,
+    Error: Clone + Send + 'static,
+    Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
+    Lock: RawMutex + Send + Sync + 'static,
+{
+    /// Creates a batching service around `service` with the lock `Lock`.
+    ///
+    /// `service` accepts a batch of requests and returns one response for each
+    /// request in the same order. `max_batch` limits the number of requests in
+    /// one call to `service`; when it is `None`, a batch may contain every
+    /// request that is pending at dispatch time.
+    pub fn new_with_lock<MaxBatch>(max_batch: MaxBatch, service: Service) -> Self
+    where
+        MaxBatch: Into<Option<NonZeroUsize>>,
+    {
+        build_batched_service(max_batch, service)
     }
 
     /// Runs `task_builder` against the single-request service, dispatching
@@ -201,7 +268,7 @@ where
     /// task yields no new requests while requests are collected.
     pub async fn run<Builder, Task>(self, task_builder: Builder) -> Task::Output
     where
-        Builder: FnOnce(BatchRequestService<Request, Response, Error>) -> Task,
+        Builder: FnOnce(BatchRequestService<Request, Response, Error, Lock>) -> Task,
         Task: Future,
     {
         let Self {
@@ -222,7 +289,7 @@ where
                     }
 
                     let remaining = max_batch.map_or(usize::MAX, |limit| limit.get() - batch.len());
-                    let (requests, backs): (Vec<Request>, Vec<BackSender<Response, Error>>) =
+                    let (requests, backs): (Vec<Request>, Vec<BackSender<Response, Error, Lock>>) =
                         std::iter::from_fn(|| match receiver.try_receive() {
                             Ok(Envelope { request, back }) => Some((request, back)),
                             Err(TryReceiveError::Empty) => None,
@@ -269,16 +336,50 @@ where
     }
 }
 
+/// Builds the channels and the single-request service for a batching loop.
+fn build_batched_service<Request, Response, Error, Service, Lock, MaxBatch>(
+    max_batch: MaxBatch,
+    service: Service,
+) -> BatchedService<Request, Response, Error, Service, Lock>
+where
+    Request: Send + 'static,
+    Response: Send + 'static,
+    Error: Clone + Send + 'static,
+    Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
+    Lock: RawMutex + Send + Sync + 'static,
+    MaxBatch: Into<Option<NonZeroUsize>>,
+{
+    let (sender, receiver) = generic_channel::<
+        Lock,
+        Envelope<Request, Response, Error, Lock>,
+        RequestChannel<Request, Response, Error, Lock>,
+    >(0);
+    let back_pool = Arc::new(LinearObjectPool::new(
+        || generic_channel::<Lock, Result<Response, Error>, BackChannel<Response, Error>>(1),
+        |back| {
+            while back.1.try_receive().is_ok() {}
+        },
+    ));
+    let request_service = BatchRequestService { sender, back_pool };
+    BatchedService {
+        max_batch: max_batch.into(),
+        receiver,
+        request_service,
+        service,
+    }
+}
+
 /// Calls the batched service with a batch and writes each response back.
-async fn dispatch_batch<Request, Response, Error, Service>(
+async fn dispatch_batch<Request, Response, Error, Service, Lock>(
     service: &Service,
     requests: Box<[Request]>,
-    back_senders: Box<[BackSender<Response, Error>]>,
+    back_senders: Box<[BackSender<Response, Error, Lock>]>,
 ) where
     Request: Send,
     Response: Send,
     Error: Clone + Send,
     Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
+    Lock: RawMutex + Send + Sync + 'static,
 {
     match service.call(requests).await {
         Ok(responses) => {
