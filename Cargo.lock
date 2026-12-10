@@ -160,6 +160,7 @@ dependencies = [
  "futures-intrusive",
  "lockfree-object-pool",
  "motore",
+ "parking_lot",
 ]
 
 [[package]]

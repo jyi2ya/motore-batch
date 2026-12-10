@@ -2,11 +2,27 @@ use std::{
     convert::Infallible,
     num::NonZeroUsize,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
 };
 
 use futures::future::join_all;
 use motore::UnaryService;
 use motore_batch::BatchedService;
+
+/// Yields to the executor once before returning.
+async fn yield_once() {
+    let mut pending = true;
+    std::future::poll_fn(move |cx| {
+        if pending {
+            pending = false;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TestError;
@@ -108,6 +124,36 @@ fn batch_error_reaches_every_request() {
         }));
 
     assert_eq!(result, vec![Err(TestError), Err(TestError), Err(TestError)]);
+}
+
+#[test]
+fn requests_across_task_polls_share_one_batch() {
+    let service = DoublingService::new(false);
+    let batch_sizes = Arc::clone(&service.batch_sizes);
+    let batched = BatchedService::new(None, service);
+    let result = futures::executor::block_on(batched.run(|service| async move {
+        let mut calls = Vec::new();
+        for request in 0..4u32 {
+            let mut call = Box::pin(service.call(request));
+            std::future::poll_fn(|cx| {
+                assert!(
+                    call.as_mut().poll(cx).is_pending(),
+                    "the send registers before the loop can receive it"
+                );
+                Poll::Ready(())
+            })
+            .await;
+            calls.push(call);
+            yield_once().await;
+        }
+        join_all(calls)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+    }));
+
+    assert_eq!(result.unwrap(), vec![0, 2, 4, 6]);
+    assert_eq!(*lock(&batch_sizes), vec![4]);
 }
 
 #[test]

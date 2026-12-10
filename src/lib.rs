@@ -15,19 +15,39 @@ use std::{
     task::Poll,
 };
 
-use futures_intrusive::channel::{
-    TryReceiveError,
-    shared::{Receiver, Sender, channel, unbuffered_channel},
+use futures_intrusive::{
+    buffer::ArrayBuf,
+    channel::{
+        TryReceiveError,
+        shared::{
+            GenericReceiver, GenericSender, Receiver, Sender, generic_channel, unbuffered_channel,
+        },
+    },
 };
 use lockfree_object_pool::LinearObjectPool;
 use motore::UnaryService;
+
+/// Buffer of a back channel, which carries at most one response.
+type BackChannel<Response, Error> = ArrayBuf<Result<Response, Error>, [Result<Response, Error>; 1]>;
+
+/// Sends one response from the batching loop back to a waiting call.
+type BackSender<Response, Error> =
+    GenericSender<parking_lot::RawMutex, Result<Response, Error>, BackChannel<Response, Error>>;
+
+/// Receives one response from the batching loop for a waiting call.
+type BackReceiver<Response, Error> =
+    GenericReceiver<parking_lot::RawMutex, Result<Response, Error>, BackChannel<Response, Error>>;
+
+/// A sender and receiver pair of a back channel, one per in-flight call.
+type BackChannelPair<Response, Error> =
+    (BackSender<Response, Error>, BackReceiver<Response, Error>);
 
 /// A request handed from the single-request service to the batching loop.
 struct Envelope<Request, Response: 'static, Error: 'static> {
     /// The request to send as part of a batch.
     request: Request,
     /// Sends the response for this request back to its waiting call.
-    back: Sender<Result<Response, Error>>,
+    back: BackSender<Response, Error>,
 }
 
 impl<Request, Response, Error> fmt::Debug for Envelope<Request, Response, Error> {
@@ -45,16 +65,7 @@ pub struct BatchRequestService<Request: 'static, Response: 'static, Error: 'stat
     /// Sends envelopes to the batching loop.
     sender: Sender<Envelope<Request, Response, Error>>,
     /// Pool of reusable back channel sender and receiver pairs.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the pool stores the sender and receiver pair directly as a tuple"
-    )]
-    back_pool: Arc<
-        LinearObjectPool<(
-            Sender<Result<Response, Error>>,
-            Receiver<Result<Response, Error>>,
-        )>,
-    >,
+    back_pool: Arc<LinearObjectPool<BackChannelPair<Response, Error>>>,
 }
 
 impl<Request, Response, Error> Clone for BatchRequestService<Request, Response, Error> {
@@ -163,7 +174,13 @@ where
     {
         let (sender, receiver) = unbuffered_channel::<Envelope<Request, Response, Error>>();
         let back_pool = Arc::new(LinearObjectPool::new(
-            || channel::<Result<Response, Error>>(1),
+            || {
+                generic_channel::<
+                    parking_lot::RawMutex,
+                    Result<Response, Error>,
+                    BackChannel<Response, Error>,
+                >(1)
+            },
             |back| {
                 while back.1.try_receive().is_ok() {}
             },
@@ -179,6 +196,9 @@ where
 
     /// Runs `task_builder` against the single-request service, dispatching
     /// each collected batch to the batched service, and returns the task output.
+    ///
+    /// A batch dispatches once it reaches `max_batch`, or once polling the
+    /// task yields no new requests while requests are collected.
     pub async fn run<Builder, Task>(self, task_builder: Builder) -> Task::Output
     where
         Builder: FnOnce(BatchRequestService<Request, Response, Error>) -> Task,
@@ -194,30 +214,42 @@ where
 
         loop {
             let outcome = poll_fn(|cx| {
-                if let Poll::Ready(output) = task.as_mut().poll(cx) {
-                    return Poll::Ready(PollOutcome::Done(output));
-                }
+                let mut batch = Vec::new();
+                let mut back_senders = Vec::new();
+                loop {
+                    if let Poll::Ready(output) = task.as_mut().poll(cx) {
+                        return Poll::Ready(PollOutcome::Done(output));
+                    }
 
-                let limit = max_batch.map_or(usize::MAX, NonZeroUsize::get);
-                let (requests, back_senders): (Vec<Request>, Vec<Sender<Result<Response, Error>>>) =
-                    std::iter::from_fn(|| match receiver.try_receive() {
-                        Ok(Envelope { request, back }) => Some((request, back)),
-                        Err(TryReceiveError::Empty) => None,
-                        Err(error) => {
-                            debug_assert!(
-                                error.is_closed(),
-                                "try_receive only fails when empty or closed"
-                            );
-                            None
-                        }
-                    })
-                    .take(limit)
-                    .unzip();
+                    let remaining = max_batch.map_or(usize::MAX, |limit| limit.get() - batch.len());
+                    let (requests, backs): (Vec<Request>, Vec<BackSender<Response, Error>>) =
+                        std::iter::from_fn(|| match receiver.try_receive() {
+                            Ok(Envelope { request, back }) => Some((request, back)),
+                            Err(TryReceiveError::Empty) => None,
+                            Err(error) => {
+                                debug_assert!(
+                                    error.is_closed(),
+                                    "try_receive only fails when empty or closed"
+                                );
+                                None
+                            }
+                        })
+                        .take(remaining)
+                        .unzip();
 
-                if requests.is_empty() {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(PollOutcome::Batch((requests, back_senders)))
+                    if requests.is_empty() {
+                        return if batch.is_empty() {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(PollOutcome::Batch((batch, back_senders)))
+                        };
+                    }
+
+                    batch.extend(requests);
+                    back_senders.extend(backs);
+                    if max_batch.is_some_and(|limit| batch.len() == limit.get()) {
+                        return Poll::Ready(PollOutcome::Batch((batch, back_senders)));
+                    }
                 }
             })
             .await;
@@ -241,7 +273,7 @@ where
 async fn dispatch_batch<Request, Response, Error, Service>(
     service: &Service,
     requests: Box<[Request]>,
-    back_senders: Box<[Sender<Result<Response, Error>>]>,
+    back_senders: Box<[BackSender<Response, Error>]>,
 ) where
     Request: Send,
     Response: Send,
