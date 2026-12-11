@@ -39,9 +39,11 @@ impl UnaryService<Box<[u32]>> for DoublingService {
 }
 
 let calls = Arc::new(AtomicUsize::new(0));
-let batched = BatchedService::new(None, DoublingService {
-    calls: Arc::clone(&calls),
-});
+let batched = BatchedService::builder()
+    .service(DoublingService {
+        calls: Arc::clone(&calls),
+    })
+    .build();
 let result = futures::executor::block_on(batched.run(|service| async move {
     // The task issues three separate calls.
     futures::future::join_all((0..3u32).map(|request| service.call(request)))

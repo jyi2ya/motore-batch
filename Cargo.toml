@@ -5,10 +5,11 @@ edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
+bon = "3.9"
 futures-intrusive = "0.5"
 lock_api = "0.4"
-lockfree-object-pool = "0.1.6"
 motore = "0.4"
+object-pool = "0.6"
 parking_lot = "0.12"
 
 [dev-dependencies]

@@ -1,6 +1,5 @@
 use std::{
     convert::Infallible,
-    num::NonZeroUsize,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -93,7 +92,7 @@ impl UnaryService<Box<[u32]>> for DoublingService {
 fn batches_calls_made_in_one_task_poll() {
     let service = DoublingService::new(false);
     let batch_sizes = Arc::clone(&service.batch_sizes);
-    let batched = BatchedService::new(None, service);
+    let batched = BatchedService::builder().service(service).build();
     let result = futures::executor::block_on(batched.run(|service| async move {
         join_all((0..3u32).map(|request| service.call(request)))
             .await
@@ -109,10 +108,11 @@ fn batches_calls_made_in_one_task_poll() {
 fn max_batch_splits_pending_requests() {
     let service = DoublingService::new(false);
     let batch_sizes = Arc::clone(&service.batch_sizes);
-    let batched = BatchedService::new(
-        Some(NonZeroUsize::try_from(2).expect("2 is non-zero")),
-        service,
-    );
+    let batched = BatchedService::builder()
+        .service(service)
+        .max_batch(2)
+        .expect("2 is not zero")
+        .build();
     let result = futures::executor::block_on(batched.run(|service| async move {
         join_all((0..5u32).map(|request| service.call(request)))
             .await
@@ -127,10 +127,31 @@ fn max_batch_splits_pending_requests() {
 }
 
 #[test]
+fn default_max_batch_splits_large_polls_into_batches_of_16() {
+    let service = DoublingService::new(false);
+    let batch_sizes = Arc::clone(&service.batch_sizes);
+    let batched = BatchedService::builder().service(service).build();
+    let result = futures::executor::block_on(batched.run(|service| async move {
+        join_all((0..40u32).map(|request| service.call(request)))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+    }));
+
+    assert_eq!(
+        result.unwrap(),
+        (0..40u32).map(|value| value * 2).collect::<Vec<_>>()
+    );
+    let mut sizes = lock(&batch_sizes).clone();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![8, 16, 16]);
+}
+
+#[test]
 fn sequential_calls_each_resolve_before_the_next() {
     let service = DoublingService::new(false);
     let batch_sizes = Arc::clone(&service.batch_sizes);
-    let batched = BatchedService::new(None, service);
+    let batched = BatchedService::builder().service(service).build();
     let result = futures::executor::block_on(batched.run(|service| async move {
         let first = service.call(3).await?;
         let second = service.call(4).await?;
@@ -144,7 +165,7 @@ fn sequential_calls_each_resolve_before_the_next() {
 #[test]
 fn batch_error_reaches_every_request() {
     let service = DoublingService::new(true);
-    let batched = BatchedService::new(None, service);
+    let batched = BatchedService::builder().service(service).build();
     let result: Vec<Result<u32, TestError>> =
         futures::executor::block_on(batched.run(|service| async move {
             join_all((0..3u32).map(|request| service.call(request))).await
@@ -157,7 +178,7 @@ fn batch_error_reaches_every_request() {
 fn requests_across_task_polls_share_one_batch() {
     let service = DoublingService::new(false);
     let batch_sizes = Arc::clone(&service.batch_sizes);
-    let batched = BatchedService::new(None, service);
+    let batched = BatchedService::builder().service(service).build();
     let result = futures::executor::block_on(batched.run(|service| async move {
         let mut calls = Vec::new();
         for request in 0..4u32 {
@@ -186,7 +207,7 @@ fn requests_across_task_polls_share_one_batch() {
 #[test]
 fn task_output_is_returned_unchanged() {
     let service = DoublingService::new(false);
-    let batched = BatchedService::new(None, service);
+    let batched = BatchedService::builder().service(service).build();
 
     assert_eq!(
         futures::executor::block_on(batched.run(|_service| async move { 42u32 })),
@@ -208,7 +229,7 @@ fn empty_task_with_infallible_service() {
         }
     }
 
-    let batched = BatchedService::new(None, EmptyService);
+    let batched = BatchedService::builder().service(EmptyService).build();
 
     assert_eq!(
         futures::executor::block_on(batched.run(|_service| async move { 7u8 })),
@@ -217,12 +238,55 @@ fn empty_task_with_infallible_service() {
 }
 
 #[test]
+fn dropped_call_does_not_disturb_later_calls() {
+    let service = DoublingService::new(false);
+    let batched = BatchedService::builder().service(service).build();
+    let result = futures::executor::block_on(batched.run(|service| async move {
+        // Register one send, let the loop collect the envelope into a batch,
+        // then drop the future before the response arrives.
+        let mut abandoned = Box::pin(service.call(100));
+        std::future::poll_fn(|cx| {
+            assert!(
+                abandoned.as_mut().poll(cx).is_pending(),
+                "the send registers before the loop can receive it"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        yield_once().await;
+        drop(abandoned);
+        let answer = service.call(5).await?;
+        Ok::<_, TestError>(answer)
+    }));
+
+    assert_eq!(result.unwrap(), 10);
+}
+
+#[test]
+fn pool_grows_beyond_its_initial_capacity() {
+    let service = DoublingService::new(false);
+    let batched = BatchedService::builder().service(service).build();
+    let result = futures::executor::block_on(batched.run(|service| async move {
+        join_all((0..40u32).map(|request| service.call(request)))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+    }));
+
+    assert_eq!(
+        result.unwrap(),
+        (0..40u32).map(|value| value * 2).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn custom_lock_supports_batching() {
     let service = DoublingService::new(false);
     let batch_sizes = Arc::clone(&service.batch_sizes);
-    let batched = BatchedService::<u32, u32, TestError, DoublingService, SpinLock>::new_with_lock(
-        None, service,
-    );
+    let batched =
+        BatchedService::<u32, u32, TestError, DoublingService, SpinLock>::builder_with_lock()
+            .service(service)
+            .build();
     let result = futures::executor::block_on(batched.run(|service| async move {
         join_all((0..3u32).map(|request| service.call(request)))
             .await

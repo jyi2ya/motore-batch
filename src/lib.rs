@@ -1,6 +1,6 @@
 //! Batched request execution for services built on Motore.
 //!
-//! [`BatchedService::new`] builds a batching service, and
+//! [`BatchedService::builder`] builds a batching service, and
 //! [`BatchedService::run`] runs a task against the single-request service it
 //! yields. Each call of that service travels to the batching loop through an
 //! unbuffered channel, and the loop drives the task future together with the
@@ -9,7 +9,7 @@
 use std::{
     fmt,
     future::{Future, poll_fn},
-    num::NonZeroUsize,
+    num::{NonZeroUsize, TryFromIntError},
     pin::pin,
     sync::Arc,
     task::Poll,
@@ -24,6 +24,7 @@ pub use motore::UnaryService;
 /// The default lock of [`BatchedService`] and [`BatchRequestService`].
 pub use parking_lot::RawMutex as DefaultLock;
 
+use bon::bon;
 use futures_intrusive::{
     buffer::ArrayBuf,
     channel::{
@@ -31,7 +32,7 @@ use futures_intrusive::{
         shared::{GenericReceiver, GenericSender, generic_channel},
     },
 };
-use lockfree_object_pool::LinearObjectPool;
+use object_pool::Pool;
 
 /// A request handed from the single-request service to the batching loop.
 struct Envelope<Request, Response: 'static, Error: 'static, Lock>
@@ -92,9 +93,11 @@ type RequestReceiver<Request, Response, Error, Lock> = GenericReceiver<
 
 /// The single-request service passed to the task builder.
 ///
-/// Each call borrows a back channel sender and receiver pair from the pool,
+/// Each call takes a back channel sender and receiver pair from the pool,
 /// sends an envelope carrying the sender through the unbuffered channel, and
-/// waits on the receiver until the batching loop writes the response.
+/// waits on the receiver until the batching loop writes the response. A call
+/// returns its pair to the pool after receiving the response; a dropped call
+/// drops its pair instead, so its channel can never reach a later call.
 ///
 /// `Lock` parameterizes the lock used by the internal channels and defaults
 /// to [`DefaultLock`]. Environments without parking support can pass a
@@ -110,7 +113,7 @@ pub struct BatchRequestService<
     /// Sends envelopes to the batching loop.
     sender: RequestSender<Request, Response, Error, Lock>,
     /// Pool of reusable back channel sender and receiver pairs.
-    back_pool: Arc<LinearObjectPool<BackChannelPair<Response, Error, Lock>>>,
+    back_pool: Arc<Pool<BackChannelPair<Response, Error, Lock>>>,
 }
 
 impl<Request, Response, Error, Lock> Clone for BatchRequestService<Request, Response, Error, Lock>
@@ -147,18 +150,24 @@ where
 {
     /// Sends the request to the batching loop and waits for its response.
     async fn call_inner(&self, request: Request) -> Result<Response, Error> {
-        let back = self.back_pool.pull_owned();
+        let reusable = self.back_pool.pull(|| {
+            generic_channel::<Lock, Result<Response, Error>, BackChannel<Response, Error>>(1)
+        });
+        let (_pool, pair) = reusable.detach();
         self.sender
             .send(Envelope {
                 request,
-                back: back.0.clone(),
+                back: pair.0.clone(),
             })
             .await
-            .expect("the unbuffered channel cannot be closed while a call is pending");
-        back.1
+            .expect("the request channel cannot be closed while a call is pending");
+        let result = pair
+            .1
             .receive()
             .await
-            .expect("the back channel cannot be closed while a call is pending")
+            .expect("the back channel cannot be closed while a call is pending");
+        self.back_pool.attach(pair);
+        result
     }
 }
 
@@ -202,7 +211,7 @@ pub struct BatchedService<
     Lock: RawMutex + Send + Sync + 'static,
 {
     /// Maximum number of requests to collect in one batch.
-    max_batch: Option<NonZeroUsize>,
+    max_batch: NonZeroUsize,
     /// Receives requests from the single-request service.
     receiver: RequestReceiver<Request, Response, Error, Lock>,
     /// Single-request service handed to the task builder.
@@ -223,6 +232,7 @@ where
     }
 }
 
+#[bon]
 impl<Request, Response, Error, Service> BatchedService<Request, Response, Error, Service>
 where
     Request: Send + 'static,
@@ -230,20 +240,33 @@ where
     Error: Clone + Send + 'static,
     Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
 {
-    /// Creates a batching service around `service` with the default lock.
+    /// Builds a batching service around `service` with the default lock.
     ///
     /// `service` accepts a batch of requests and returns one response for each
-    /// request in the same order. `max_batch` limits the number of requests in
-    /// one call to `service`; when it is `None`, a batch may contain every
-    /// request that is pending at dispatch time.
-    pub fn new<MaxBatch>(max_batch: MaxBatch, service: Service) -> Self
-    where
-        MaxBatch: Into<Option<NonZeroUsize>>,
-    {
-        build_batched_service(max_batch, service)
+    /// request in the same order. `initial_back_channels` pre-allocates that
+    /// many back channels and defaults to 4; the pool grows while more calls
+    /// are in flight. `max_batch` limits the number of requests in one call
+    /// to `service` and defaults to 16.
+    #[builder(finish_fn = build)]
+    pub fn builder(
+        service: Service,
+        #[builder(default = 4)] initial_back_channels: usize,
+        /// Limits the number of requests in one call to `service`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the value is zero.
+        #[builder(
+            with = |value: usize| -> Result<_, TryFromIntError> { NonZeroUsize::try_from(value) },
+            default = NonZeroUsize::new(16).expect("16 is not zero"),
+        )]
+        max_batch: NonZeroUsize,
+    ) -> Self {
+        build_batched_service(initial_back_channels, max_batch, service)
     }
 }
 
+#[bon]
 impl<Request, Response, Error, Service, Lock>
     BatchedService<Request, Response, Error, Service, Lock>
 where
@@ -253,17 +276,29 @@ where
     Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
     Lock: RawMutex + Send + Sync + 'static,
 {
-    /// Creates a batching service around `service` with the lock `Lock`.
+    /// Builds a batching service around `service` with the lock `Lock`.
     ///
     /// `service` accepts a batch of requests and returns one response for each
-    /// request in the same order. `max_batch` limits the number of requests in
-    /// one call to `service`; when it is `None`, a batch may contain every
-    /// request that is pending at dispatch time.
-    pub fn new_with_lock<MaxBatch>(max_batch: MaxBatch, service: Service) -> Self
-    where
-        MaxBatch: Into<Option<NonZeroUsize>>,
-    {
-        build_batched_service(max_batch, service)
+    /// request in the same order. `initial_back_channels` pre-allocates that
+    /// many back channels and defaults to 4; the pool grows while more calls
+    /// are in flight. `max_batch` limits the number of requests in one call
+    /// to `service` and defaults to 16.
+    #[builder(finish_fn = build)]
+    pub fn builder_with_lock(
+        service: Service,
+        #[builder(default = 4)] initial_back_channels: usize,
+        /// Limits the number of requests in one call to `service`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the value is zero.
+        #[builder(
+            with = |value: usize| -> Result<_, TryFromIntError> { NonZeroUsize::try_from(value) },
+            default = NonZeroUsize::new(16).expect("16 is not zero"),
+        )]
+        max_batch: NonZeroUsize,
+    ) -> Self {
+        build_batched_service(initial_back_channels, max_batch, service)
     }
 
     /// Runs `task_builder` against the single-request service, dispatching
@@ -293,7 +328,7 @@ where
                         return Poll::Ready(PollOutcome::Done(output));
                     }
 
-                    let remaining = max_batch.map_or(usize::MAX, |limit| limit.get() - batch.len());
+                    let remaining = max_batch.get() - batch.len();
                     let (requests, backs): (Vec<Request>, Vec<BackSender<Response, Error, Lock>>) =
                         std::iter::from_fn(|| match receiver.try_receive() {
                             Ok(Envelope { request, back }) => Some((request, back)),
@@ -319,7 +354,7 @@ where
 
                     batch.extend(requests);
                     back_senders.extend(backs);
-                    if max_batch.is_some_and(|limit| batch.len() == limit.get()) {
+                    if batch.len() == max_batch.get() {
                         return Poll::Ready(PollOutcome::Batch((batch, back_senders)));
                     }
                 }
@@ -342,8 +377,9 @@ where
 }
 
 /// Builds the channels and the single-request service for a batching loop.
-fn build_batched_service<Request, Response, Error, Service, Lock, MaxBatch>(
-    max_batch: MaxBatch,
+fn build_batched_service<Request, Response, Error, Service, Lock>(
+    initial_back_channels: usize,
+    max_batch: NonZeroUsize,
     service: Service,
 ) -> BatchedService<Request, Response, Error, Service, Lock>
 where
@@ -352,22 +388,18 @@ where
     Error: Clone + Send + 'static,
     Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
     Lock: RawMutex + Send + Sync + 'static,
-    MaxBatch: Into<Option<NonZeroUsize>>,
 {
     let (sender, receiver) = generic_channel::<
         Lock,
         Envelope<Request, Response, Error, Lock>,
         RequestChannel<Request, Response, Error, Lock>,
     >(0);
-    let back_pool = Arc::new(LinearObjectPool::new(
-        || generic_channel::<Lock, Result<Response, Error>, BackChannel<Response, Error>>(1),
-        |back| {
-            while back.1.try_receive().is_ok() {}
-        },
-    ));
+    let back_pool = Arc::new(Pool::new(initial_back_channels, || {
+        generic_channel::<Lock, Result<Response, Error>, BackChannel<Response, Error>>(1)
+    }));
     let request_service = BatchRequestService { sender, back_pool };
     BatchedService {
-        max_batch: max_batch.into(),
+        max_batch,
         receiver,
         request_service,
         service,
