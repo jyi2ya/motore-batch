@@ -6,6 +6,8 @@ Motore services work with one request at a time. When a downstream protocol acce
 
 A batch dispatches once it reaches `max_batch`, or as soon as the task stops producing new calls. Requests and responses pair by position, and a failed batch delivers its error to every request in the batch, so the batched service error type must implement `Clone`. Only `UnaryService` is supported; services that need a Motore context cannot be driven from the context-free task future.
 
+The `service_send` feature, enabled by default, forwards to the motore feature of the same name and keeps the batching machinery `Send`. Build with `default-features = false` to drop every `Send` requirement in single-threaded environments such as wasm.
+
 > Note: the use case described above is made up. The actual purpose of this crate is an abstraction that conveniently gathers requests automatically and batches host calls in wasm. :-P
 
 ```rust

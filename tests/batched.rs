@@ -76,6 +76,12 @@ impl UnaryService<Box<[u32]>> for DoublingService {
 
     type Error = TestError;
 
+    /// Doubles each request and records the batch size.
+    ///
+    /// # Cancellation
+    ///
+    /// The call records the batch size and completes on its first poll, so
+    /// cancellation happens either before any effect or after all of them.
     async fn call(&self, requests: Box<[u32]>) -> Result<Self::Response, Self::Error> {
         lock(&self.batch_sizes).push(requests.len());
         if self.fail {
@@ -224,6 +230,12 @@ fn empty_task_with_infallible_service() {
 
         type Error = Infallible;
 
+        /// Returns the batch unchanged.
+        ///
+        /// # Cancellation
+        ///
+        /// The call completes on its first poll, so cancellation happens
+        /// either before any effect or after all of them.
         async fn call(&self, requests: Box<[Infallible]>) -> Result<Self::Response, Self::Error> {
             Ok(requests)
         }
@@ -277,6 +289,64 @@ fn pool_grows_beyond_its_initial_capacity() {
         result.unwrap(),
         (0..40u32).map(|value| value * 2).collect::<Vec<_>>()
     );
+}
+
+#[cfg(not(feature = "service_send"))]
+#[test]
+fn batching_types_stay_single_threaded() {
+    use motore_batch::BatchRequestService;
+
+    static_assertions::assert_not_impl_any!(BatchedService<u32, u32, TestError, DoublingService>: Send, Sync);
+    static_assertions::assert_not_impl_any!(BatchRequestService<u32, u32, TestError>: Send, Sync);
+}
+
+#[cfg(not(feature = "service_send"))]
+#[test]
+fn non_send_service_supports_batching() {
+    use std::rc::Rc;
+
+    /// Adds a shared offset to every request.
+    struct RcOffsetService(Rc<u32>);
+
+    impl UnaryService<Box<[u32]>> for RcOffsetService {
+        type Response = Box<[u32]>;
+
+        type Error = TestError;
+
+        /// Adds the shared offset to every request.
+        ///
+        /// # Cancellation
+        ///
+        /// The call completes on its first poll, so cancellation happens
+        /// either before any effect or after all of them.
+        async fn call(&self, requests: Box<[u32]>) -> Result<Self::Response, Self::Error> {
+            let offset = *self.0;
+            Ok(requests
+                .iter()
+                .map(|request| request + offset)
+                .collect::<Box<[_]>>())
+        }
+    }
+
+    let batched = BatchedService::builder()
+        .service(RcOffsetService(Rc::new(10)))
+        .build();
+    let result = futures::executor::block_on(batched.run(|service| async move {
+        join_all((0..3u32).map(|request| service.call(request)))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+    }));
+
+    assert_eq!(result.unwrap(), vec![10, 11, 12]);
+}
+
+#[cfg(feature = "service_send")]
+#[test]
+fn batching_types_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<BatchedService<u32, u32, TestError, DoublingService>>();
+    assert_send_sync::<BatchedService<u32, u32, TestError, DoublingService, SpinLock>>();
 }
 
 #[test]

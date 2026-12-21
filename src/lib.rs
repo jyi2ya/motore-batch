@@ -5,6 +5,12 @@
 //! yields. Each call of that service travels to the batching loop through an
 //! unbuffered channel, and the loop drives the task future together with the
 //! batched service calls.
+//!
+//! The `service_send` feature, enabled by default, forwards to the motore
+//! feature of the same name and keeps the batching machinery `Send`, so a
+//! multi-threaded runtime can drive it. Building with
+//! `default-features = false` drops every `Send` requirement, which suits
+//! single-threaded environments like wasm.
 
 use std::{
     fmt,
@@ -34,6 +40,97 @@ use futures_intrusive::{
 };
 use object_pool::Pool;
 
+#[cfg(not(feature = "service_send"))]
+use std::marker::PhantomData;
+
+/// The thread-safety bounds of the batching machinery while the
+/// `service_send` feature is on.
+///
+/// The marker traits collapse the conditional `Send` requirements into
+/// single names, so both feature configurations share one implementation.
+#[cfg(feature = "service_send")]
+#[doc(hidden)]
+pub mod maybe_send {
+    /// Requires `Send`, matching the future returned by motore with `service_send`.
+    pub trait MaybeSend: Send {}
+    impl<T: Send> MaybeSend for T {}
+
+    /// Requires `Send + Sync` for the batched service itself.
+    pub trait MaybeSendSync: Send + Sync {}
+    impl<T: Send + Sync> MaybeSendSync for T {}
+
+    /// The lock bounds of the internal channels.
+    pub trait MaybeSendSyncLock: super::RawMutex + Send + Sync + 'static {}
+    impl<Lock: super::RawMutex + Send + Sync + 'static> MaybeSendSyncLock for Lock {}
+}
+
+/// The thread-safety bounds of the batching machinery while the
+/// `service_send` feature is off, for single-threaded environments.
+///
+/// The marker traits collapse the conditional `Send` requirements into
+/// single names, so both feature configurations share one implementation.
+#[cfg(not(feature = "service_send"))]
+#[doc(hidden)]
+pub mod maybe_send {
+    /// Applies to every type, keeping the batching machinery free of `Send` requirements.
+    pub trait MaybeSend {}
+    impl<T> MaybeSend for T {}
+
+    /// Applies to every type, keeping the batched service free of `Send` and `Sync` requirements.
+    pub trait MaybeSendSync {}
+    impl<T> MaybeSendSync for T {}
+
+    /// The lock bounds of the internal channels.
+    pub trait MaybeSendSyncLock: super::RawMutex + 'static {}
+    impl<Lock: super::RawMutex + 'static> MaybeSendSyncLock for Lock {}
+}
+
+use maybe_send::{MaybeSend, MaybeSendSync, MaybeSendSyncLock};
+
+/// The item wrapper of the internal channels.
+///
+/// With the `service_send` feature the items are the values themselves.
+/// Without the feature each item is a `SendWrapper`, which satisfies the
+/// `Send` requirement of the futures-intrusive channel constructor while
+/// the value itself stays on the thread that created it.
+///
+/// [`SendWrapper`]: send_wrapper::SendWrapper
+#[cfg(feature = "service_send")]
+mod sendable {
+    /// The form of an item stored in a channel.
+    pub(crate) type Sendable<T> = T;
+
+    /// Stores a value in its channel item form.
+    pub(crate) const fn wrap<T>(value: T) -> Sendable<T> {
+        value
+    }
+
+    /// Recovers a value from its channel item form.
+    pub(crate) const fn unwrap<T>(value: Sendable<T>) -> T {
+        value
+    }
+}
+
+#[cfg(not(feature = "service_send"))]
+mod sendable {
+    use send_wrapper::SendWrapper;
+
+    /// The form of an item stored in a channel.
+    pub(crate) type Sendable<T> = SendWrapper<T>;
+
+    /// Stores a value in its channel item form.
+    pub(crate) fn wrap<T>(value: T) -> Sendable<T> {
+        SendWrapper::new(value)
+    }
+
+    /// Recovers a value from its channel item form.
+    pub(crate) fn unwrap<T>(value: Sendable<T>) -> T {
+        value.take()
+    }
+}
+
+use sendable::{Sendable, unwrap, wrap};
+
 /// A request handed from the single-request service to the batching loop.
 struct Envelope<Request, Response: 'static, Error: 'static, Lock>
 where
@@ -55,15 +152,16 @@ where
 }
 
 /// Buffer of a back channel, which carries at most one response.
-type BackChannel<Response, Error> = ArrayBuf<Result<Response, Error>, [Result<Response, Error>; 1]>;
+type BackChannel<Response, Error> =
+    ArrayBuf<Sendable<Result<Response, Error>>, [Sendable<Result<Response, Error>>; 1]>;
 
 /// Sends one response from the batching loop back to a waiting call.
 type BackSender<Response, Error, Lock> =
-    GenericSender<Lock, Result<Response, Error>, BackChannel<Response, Error>>;
+    GenericSender<Lock, Sendable<Result<Response, Error>>, BackChannel<Response, Error>>;
 
 /// Receives one response from the batching loop for a waiting call.
 type BackReceiver<Response, Error, Lock> =
-    GenericReceiver<Lock, Result<Response, Error>, BackChannel<Response, Error>>;
+    GenericReceiver<Lock, Sendable<Result<Response, Error>>, BackChannel<Response, Error>>;
 
 /// A sender and receiver pair of a back channel, one per in-flight call.
 type BackChannelPair<Response, Error, Lock> = (
@@ -73,21 +171,21 @@ type BackChannelPair<Response, Error, Lock> = (
 
 /// Buffer of the request channel, which never stores an envelope.
 type RequestChannel<Request, Response, Error, Lock> = ArrayBuf<
-    Envelope<Request, Response, Error, Lock>,
-    [Envelope<Request, Response, Error, Lock>; 0],
+    Sendable<Envelope<Request, Response, Error, Lock>>,
+    [Sendable<Envelope<Request, Response, Error, Lock>>; 0],
 >;
 
 /// Sends envelopes from the single-request service to the batching loop.
 type RequestSender<Request, Response, Error, Lock> = GenericSender<
     Lock,
-    Envelope<Request, Response, Error, Lock>,
+    Sendable<Envelope<Request, Response, Error, Lock>>,
     RequestChannel<Request, Response, Error, Lock>,
 >;
 
 /// Receives envelopes from the single-request service.
 type RequestReceiver<Request, Response, Error, Lock> = GenericReceiver<
     Lock,
-    Envelope<Request, Response, Error, Lock>,
+    Sendable<Envelope<Request, Response, Error, Lock>>,
     RequestChannel<Request, Response, Error, Lock>,
 >;
 
@@ -108,23 +206,28 @@ pub struct BatchRequestService<
     Error: 'static,
     Lock = DefaultLock,
 > where
-    Lock: RawMutex + Send + Sync + 'static,
+    Lock: MaybeSendSyncLock,
 {
     /// Sends envelopes to the batching loop.
     sender: RequestSender<Request, Response, Error, Lock>,
     /// Pool of reusable back channel sender and receiver pairs.
     back_pool: Arc<Pool<BackChannelPair<Response, Error, Lock>>>,
+    /// Marks the service single-threaded while the `service_send` feature is off.
+    #[cfg(not(feature = "service_send"))]
+    _single_threaded: PhantomData<*mut ()>,
 }
 
 impl<Request, Response, Error, Lock> Clone for BatchRequestService<Request, Response, Error, Lock>
 where
-    Lock: RawMutex + Send + Sync + 'static,
+    Lock: MaybeSendSyncLock,
 {
     /// Creates another handle to the same batching loop.
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
             back_pool: Arc::clone(&self.back_pool),
+            #[cfg(not(feature = "service_send"))]
+            _single_threaded: PhantomData,
         }
     }
 }
@@ -132,7 +235,7 @@ where
 impl<Request, Response, Error, Lock> fmt::Debug
     for BatchRequestService<Request, Response, Error, Lock>
 where
-    Lock: RawMutex + Send + Sync + 'static,
+    Lock: MaybeSendSyncLock,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -143,29 +246,35 @@ where
 
 impl<Request, Response, Error, Lock> BatchRequestService<Request, Response, Error, Lock>
 where
-    Request: Send,
-    Response: Send,
-    Error: Send,
-    Lock: RawMutex + Send + Sync + 'static,
+    Request: MaybeSend,
+    Response: MaybeSend,
+    Error: MaybeSend,
+    Lock: MaybeSendSyncLock,
 {
     /// Sends the request to the batching loop and waits for its response.
     async fn call_inner(&self, request: Request) -> Result<Response, Error> {
-        let reusable = self.back_pool.pull(|| {
-            generic_channel::<Lock, Result<Response, Error>, BackChannel<Response, Error>>(1)
-        });
+        let reusable =
+            self.back_pool.pull(|| {
+                generic_channel::<
+                    Lock,
+                    Sendable<Result<Response, Error>>,
+                    BackChannel<Response, Error>,
+                >(1)
+            });
         let (_pool, pair) = reusable.detach();
         self.sender
-            .send(Envelope {
+            .send(wrap(Envelope {
                 request,
                 back: pair.0.clone(),
-            })
+            }))
             .await
             .expect("the request channel cannot be closed while a call is pending");
-        let result = pair
-            .1
-            .receive()
-            .await
-            .expect("the back channel cannot be closed while a call is pending");
+        let result = unwrap(
+            pair.1
+                .receive()
+                .await
+                .expect("the back channel cannot be closed while a call is pending"),
+        );
         self.back_pool.attach(pair);
         result
     }
@@ -174,15 +283,22 @@ where
 impl<Request, Response, Error, Lock> UnaryService<Request>
     for BatchRequestService<Request, Response, Error, Lock>
 where
-    Request: Send,
-    Response: Send,
-    Error: Send,
-    Lock: RawMutex + Send + Sync + 'static,
+    Request: MaybeSend,
+    Response: MaybeSend,
+    Error: MaybeSend,
+    Lock: MaybeSendSyncLock,
 {
     type Response = Response;
 
     type Error = Error;
 
+    /// Processes one request through the batching loop.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future is safe at any point. The call's back
+    /// channel closes, so the dispatched batch discards the orphaned
+    /// response and later calls keep their own responses.
     async fn call(&self, request: Request) -> Result<Self::Response, Self::Error> {
         self.call_inner(request).await
     }
@@ -208,7 +324,7 @@ pub struct BatchedService<
     Service,
     Lock = DefaultLock,
 > where
-    Lock: RawMutex + Send + Sync + 'static,
+    Lock: MaybeSendSyncLock,
 {
     /// Maximum number of requests to collect in one batch.
     max_batch: NonZeroUsize,
@@ -218,12 +334,15 @@ pub struct BatchedService<
     request_service: BatchRequestService<Request, Response, Error, Lock>,
     /// Service called with each collected batch of requests.
     service: Service,
+    /// Marks the service single-threaded while the `service_send` feature is off.
+    #[cfg(not(feature = "service_send"))]
+    _single_threaded: PhantomData<*mut ()>,
 }
 
 impl<Request, Response, Error, Service, Lock> fmt::Debug
     for BatchedService<Request, Response, Error, Service, Lock>
 where
-    Lock: RawMutex + Send + Sync + 'static,
+    Lock: MaybeSendSyncLock,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -235,10 +354,11 @@ where
 #[bon]
 impl<Request, Response, Error, Service> BatchedService<Request, Response, Error, Service>
 where
-    Request: Send + 'static,
-    Response: Send + 'static,
-    Error: Clone + Send + 'static,
-    Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
+    Request: MaybeSend + 'static,
+    Response: MaybeSend + 'static,
+    Error: Clone + MaybeSend + 'static,
+    Service:
+        UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + MaybeSendSync,
 {
     /// Builds a batching service around `service` with the default lock.
     ///
@@ -270,11 +390,12 @@ where
 impl<Request, Response, Error, Service, Lock>
     BatchedService<Request, Response, Error, Service, Lock>
 where
-    Request: Send + 'static,
-    Response: Send + 'static,
-    Error: Clone + Send + 'static,
-    Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
-    Lock: RawMutex + Send + Sync + 'static,
+    Request: MaybeSend + 'static,
+    Response: MaybeSend + 'static,
+    Error: Clone + MaybeSend + 'static,
+    Service:
+        UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + MaybeSendSync,
+    Lock: MaybeSendSyncLock,
 {
     /// Builds a batching service around `service` with the lock `Lock`.
     ///
@@ -316,6 +437,8 @@ where
             receiver,
             request_service,
             service,
+            #[cfg(not(feature = "service_send"))]
+                _single_threaded: _,
         } = self;
         let mut task = pin!(task_builder(request_service));
 
@@ -331,7 +454,10 @@ where
                     let remaining = max_batch.get() - batch.len();
                     let (requests, backs): (Vec<Request>, Vec<BackSender<Response, Error, Lock>>) =
                         std::iter::from_fn(|| match receiver.try_receive() {
-                            Ok(Envelope { request, back }) => Some((request, back)),
+                            Ok(envelope) => {
+                                let Envelope { request, back } = unwrap(envelope);
+                                Some((request, back))
+                            }
                             Err(TryReceiveError::Empty) => None,
                             Err(error) => {
                                 debug_assert!(
@@ -383,26 +509,34 @@ fn build_batched_service<Request, Response, Error, Service, Lock>(
     service: Service,
 ) -> BatchedService<Request, Response, Error, Service, Lock>
 where
-    Request: Send + 'static,
-    Response: Send + 'static,
-    Error: Clone + Send + 'static,
-    Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
-    Lock: RawMutex + Send + Sync + 'static,
+    Request: MaybeSend + 'static,
+    Response: MaybeSend + 'static,
+    Error: Clone + MaybeSend + 'static,
+    Service:
+        UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + MaybeSendSync,
+    Lock: MaybeSendSyncLock,
 {
     let (sender, receiver) = generic_channel::<
         Lock,
-        Envelope<Request, Response, Error, Lock>,
+        Sendable<Envelope<Request, Response, Error, Lock>>,
         RequestChannel<Request, Response, Error, Lock>,
     >(0);
     let back_pool = Arc::new(Pool::new(initial_back_channels, || {
-        generic_channel::<Lock, Result<Response, Error>, BackChannel<Response, Error>>(1)
+        generic_channel::<Lock, Sendable<Result<Response, Error>>, BackChannel<Response, Error>>(1)
     }));
-    let request_service = BatchRequestService { sender, back_pool };
+    let request_service = BatchRequestService {
+        sender,
+        back_pool,
+        #[cfg(not(feature = "service_send"))]
+        _single_threaded: PhantomData,
+    };
     BatchedService {
         max_batch,
         receiver,
         request_service,
         service,
+        #[cfg(not(feature = "service_send"))]
+        _single_threaded: PhantomData,
     }
 }
 
@@ -412,11 +546,12 @@ async fn dispatch_batch<Request, Response, Error, Service, Lock>(
     requests: Box<[Request]>,
     back_senders: Box<[BackSender<Response, Error, Lock>]>,
 ) where
-    Request: Send,
-    Response: Send,
-    Error: Clone + Send,
-    Service: UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + Send + Sync,
-    Lock: RawMutex + Send + Sync + 'static,
+    Request: MaybeSend,
+    Response: MaybeSend,
+    Error: Clone + MaybeSend,
+    Service:
+        UnaryService<Box<[Request]>, Response = Box<[Response]>, Error = Error> + MaybeSendSync,
+    Lock: MaybeSendSyncLock,
 {
     match service.call(requests).await {
         Ok(responses) => {
@@ -426,12 +561,12 @@ async fn dispatch_batch<Request, Response, Error, Service, Lock>(
                 "the batched service returned a response count that differs from the request count",
             );
             for (response, back_sender) in responses.into_iter().zip(back_senders) {
-                drop(back_sender.send(Ok(response)).await);
+                drop(back_sender.send(wrap(Ok(response))).await);
             }
         }
         Err(error) => {
             for back_sender in back_senders {
-                drop(back_sender.send(Err(error.clone())).await);
+                drop(back_sender.send(wrap(Err(error.clone()))).await);
             }
         }
     }
